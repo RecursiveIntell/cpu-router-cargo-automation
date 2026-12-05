@@ -1,15 +1,16 @@
 name: CI
 
 on:
-  # MSI CI: manual dispatch only. Previous triggers: push, pull_request
-  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: msi
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.14"]
