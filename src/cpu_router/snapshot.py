@@ -242,41 +242,79 @@ def sibling_tree_digest(root: Path, relative_files: list[str]) -> str:
 
 
 def build_snapshot_with_siblings(
-    app_root: Path, siblings: dict[str, dict], provenance: dict | None = None
+    app_root: Path,
+    siblings: dict[str, dict],
+    provenance: dict | None = None,
+    vendor: dict | None = None,
 ) -> Snapshot:
-    """Admit the app git tree plus declared out-of-root sibling trees (Task B+A).
+    """Admit explicit sibling source roots while preserving Cargo relative paths.
 
-    ``siblings`` maps a sibling name (validated against NAME_RE) to a mapping with:
-      - ``root``: the sibling directory on the client (must exist and be a directory),
-      - ``files``: the relative file paths to carry from that sibling,
-      - ``tree_sha256``: the pinned digest of the sibling's (path, sha256) rows.
-
-    Each sibling is carried under ``_siblings/<name>/``. A collision with an app member
-    or a digest mismatch refuses the snapshot. The result is one
-    ordinary snapshot, so the owner's existing manifest and archive verification applies unchanged.
+    The app is placed at ``_workspace/<app-name>`` and each sibling at
+    ``_workspace/<sibling-name>``. Sibling roots must be direct neighbors of the app root;
+    therefore an app dependency written as ``../Libraries/crate`` resolves unchanged after
+    extraction. ``siblings`` maps the mount name to root/files/tree_sha256.
     """
     app_root = app_root.resolve(strict=True)
     base = git_snapshot(app_root)
-    paths = [entry["path"] for entry in base.manifest]
-    extra = {}
-    pins = {}
+    app_name = app_root.name
+    if not NAME_RE.fullmatch(app_name) or app_name in FORBIDDEN_COMPONENTS:
+        raise ValueError("app root name is not safe for snapshot layout")
+    cargo_root = f"_workspace/{app_name}"
+    paths = [f"{cargo_root}/{entry['path']}" for entry in base.manifest]
+    extra = {path: (app_root, PurePosixPath(path.removeprefix(cargo_root + "/"))) for path in paths}
+    expected_app = {f"{cargo_root}/{entry['path']}": entry["sha256"] for entry in base.manifest}
+    expected_trees = {}
     for name, spec in sorted(siblings.items()):
-        if not NAME_RE.fullmatch(name):
+        if not NAME_RE.fullmatch(name) or name in FORBIDDEN_COMPONENTS:
             raise ValueError(f"invalid sibling name: {name!r}")
         if set(spec) != {"root", "files", "tree_sha256"}:
             raise ValueError(f"sibling {name} must declare root, files, and tree_sha256")
         sibling_root = Path(spec["root"]).resolve(strict=True)
-        if not sibling_root.is_dir():
-            raise ValueError(f"sibling {name} root is not a directory")
-        files = sorted({str(PurePosixPath(f)) for f in spec["files"]})
+        if not sibling_root.is_dir() or sibling_root.parent != app_root.parent:
+            raise ValueError(f"sibling {name} must be a direct neighboring directory")
+        files = sorted({str(validate_relative_path(f)) for f in spec["files"]})
         if not files:
             raise ValueError(f"sibling {name} declares no files")
-        label = f"sibling {name}"
-        pins[label] = spec["tree_sha256"]
+        expected_trees[name] = {
+            "files": files,
+            "tree_sha256": spec["tree_sha256"],
+            "archive_prefix": f"_workspace/{name}",
+        }
         for relative in files:
-            target = f"{SIBLING_PREFIX}/{name}/{relative}"
-            extra[target] = (sibling_root, validate_relative_path(relative), label)
-    return _snapshot_from_mixed_sources(app_root, paths, extra, pins, provenance or base.provenance)
+            target = f"_workspace/{name}/{relative}"
+            if target in extra:
+                raise ValueError(f"snapshot source path collision: {target}")
+            paths.append(target)
+            extra[target] = (sibling_root, PurePosixPath(relative))
+    if vendor is not None:
+        if set(vendor) != {"root", "files", "tree_sha256"}:
+            raise ValueError("vendor must declare root, files, and tree_sha256")
+        vendor_root = Path(vendor["root"]).resolve(strict=True)
+        if not vendor_root.is_dir() or vendor_root.parent != app_root.parent:
+            raise ValueError("vendor root must be a direct neighboring directory")
+        vendor_files = sorted({str(validate_relative_path(f)) for f in vendor["files"]})
+        if not vendor_files:
+            raise ValueError("vendor declares no files")
+        expected_trees["vendor"] = {
+            "files": vendor_files,
+            "tree_sha256": vendor["tree_sha256"],
+            "archive_prefix": VENDOR_PREFIX,
+        }
+        for relative in vendor_files:
+            target = f"{VENDOR_PREFIX}/{relative}"
+            if target in extra:
+                raise ValueError(f"snapshot source path collision: {target}")
+            paths.append(target)
+            extra[target] = (vendor_root, PurePosixPath(relative))
+    metadata = dict(base.provenance)
+    if provenance:
+        metadata.update(provenance)
+    metadata.update({"source_layout": "workspace-relative-v1", "cargo_root": cargo_root})
+    if vendor is not None:
+        metadata["vendor_root"] = VENDOR_PREFIX
+    return _snapshot_from_mixed_sources(
+        app_root, paths, extra, metadata, cargo_root, expected_app, expected_trees
+    )
 
 
 VENDOR_PREFIX = "_vendor"
@@ -294,56 +332,84 @@ def build_vendor_snapshot(app_root: Path, vendor: dict, provenance: dict | None 
     vendor_root = Path(vendor["root"]).resolve(strict=True)
     if not vendor_root.is_dir():
         raise ValueError("vendor root is not a directory")
-    files = sorted({str(PurePosixPath(f)) for f in vendor["files"]})
+    files = sorted({str(validate_relative_path(f)) for f in vendor["files"]})
     if not files:
         raise ValueError("vendor declares no files")
-    base_paths = [entry["path"] for entry in git_snapshot(app_root).manifest]
-    extra = {
-        f"{VENDOR_PREFIX}/{relative}": (vendor_root, validate_relative_path(relative), "vendor")
-        for relative in files
+    app_root = app_root.resolve(strict=True)
+    base = git_snapshot(app_root)
+    extra = {}
+    paths = [entry["path"] for entry in base.manifest]
+    for relative in files:
+        target = f"{VENDOR_PREFIX}/{relative}"
+        if target in extra or target in paths:
+            raise ValueError(f"snapshot source path collision: {target}")
+        paths.append(target)
+        extra[target] = (vendor_root, PurePosixPath(relative))
+    metadata = dict(provenance or base.provenance)
+    metadata["vendor_root"] = VENDOR_PREFIX
+    expected_app = {entry["path"]: entry["sha256"] for entry in base.manifest}
+    expected_trees = {
+        VENDOR_PREFIX: {
+            "files": files,
+            "tree_sha256": vendor["tree_sha256"],
+            "archive_prefix": VENDOR_PREFIX,
+        }
     }
     return _snapshot_from_mixed_sources(
-        app_root.resolve(strict=True), base_paths, extra, {"vendor": vendor["tree_sha256"]}, provenance or {}
+        app_root, paths, extra, metadata, ".", expected_app, expected_trees
     )
 
 
-def _snapshot_from_mixed_sources(app_root, paths, extra, pins, provenance) -> Snapshot:
+def _snapshot_from_mixed_sources(
+    app_root,
+    paths,
+    extra,
+    provenance,
+    cargo_root=".",
+    expected_app=None,
+    expected_trees=None,
+) -> Snapshot:
     """Build a snapshot whose entries come from the app root or explicit sibling roots.
 
     Reuses the same bounds and tar layout as create_snapshot_from_paths so the owner sees one format.
     """
-    app_paths = set(paths)
-    collisions = app_paths.intersection(extra)
-    if collisions:
-        raise ValueError(f"snapshot source path collision: {min(collisions)}")
-    unique = sorted(app_paths.union(extra))
+    unique = sorted(set(paths))
     if len(unique) > MAX_FILES:
         raise ValueError("snapshot file-count limit exceeded")
-    if "Cargo.toml" not in unique or "Cargo.lock" not in unique:
-        raise ValueError("snapshot requires root Cargo.toml and Cargo.lock")
+    required = {"Cargo.toml", "Cargo.lock"} if cargo_root == "." else {
+        f"{cargo_root}/Cargo.toml", f"{cargo_root}/Cargo.lock"
+    }
+    if not required.issubset(unique):
+        raise ValueError("snapshot requires Cargo root Cargo.toml and Cargo.lock")
     manifest = []
     payloads = {}
-    pin_rows = {label: [] for label in pins}
     total = 0
     for relative in unique:
         parsed = validate_relative_path(relative)
         if relative in extra:
-            source_root, source_relative, label = extra[relative]
+            source_root, source_relative = extra[relative]
             data, metadata = read_regular_file_no_follow(source_root, source_relative)
         else:
             data, metadata = read_regular_file_no_follow(app_root, parsed)
+        if expected_app is not None and relative in expected_app:
+            if sha256(data) != expected_app[relative]:
+                raise ValueError(f"app source changed after snapshot selection: {relative}")
         total += len(data)
         if total > MAX_TOTAL_BYTES:
             raise ValueError("snapshot aggregate-size limit exceeded")
         mode = 0o755 if metadata.st_mode & stat.S_IXUSR else 0o644
-        digest = sha256(data)
-        if relative in extra:
-            pin_rows[label].append({"path": source_relative.as_posix(), "sha256": digest})
-        manifest.append({"path": relative, "bytes": len(data), "sha256": digest, "mode": mode})
+        manifest.append({"path": relative, "bytes": len(data), "sha256": sha256(data), "mode": mode})
         payloads[relative] = data
-    for label, rows in pin_rows.items():
-        if sha256(canonical_json(rows)) != pins[label]:
-            raise ValueError(f"{label} tree digest does not match its pin")
+    for name, pin in (expected_trees or {}).items():
+        rows = []
+        for relative in sorted(pin["files"]):
+            archive_path = f"{pin['archive_prefix']}/{relative}"
+            data = payloads.get(archive_path)
+            if data is None:
+                raise ValueError(f"pinned source file missing from archive payload: {archive_path}")
+            rows.append({"path": relative, "sha256": sha256(data)})
+        if sha256(canonical_json(rows)) != pin["tree_sha256"]:
+            raise ValueError(f"{name} tree digest does not match its pin")
     manifest_hash = sha256(canonical_json(manifest))
     raw = io.BytesIO()
     with (
@@ -380,8 +446,24 @@ def validate_envelope(envelope: object) -> tuple[bytes, list[dict]]:
     ):
         raise ValueError("invalid Cargo snapshot envelope")
     manifest = envelope["manifest"]
+    provenance = envelope["provenance"]
+    if not isinstance(provenance, dict):
+        raise ValueError("snapshot provenance must be an object")
     if not isinstance(manifest, list) or not 2 <= len(manifest) <= MAX_FILES:
         raise ValueError("invalid manifest length")
+    cargo_root = provenance.get("cargo_root", ".")
+    if cargo_root != ".":
+        validate_relative_path(cargo_root)
+    vendor_root = provenance.get("vendor_root")
+    if vendor_root is not None:
+        validate_relative_path(vendor_root)
+        if not any(
+            isinstance(entry, dict)
+            and isinstance(entry.get("path"), str)
+            and entry["path"].startswith(vendor_root + "/")
+            for entry in manifest
+        ):
+            raise ValueError("vendor root has no declared source files")
     paths: list[str] = []
     total = 0
     for entry in manifest:
@@ -405,7 +487,10 @@ def validate_envelope(envelope: object) -> tuple[bytes, list[dict]]:
         total += entry["bytes"]
     if paths != sorted(set(paths)) or total > MAX_TOTAL_BYTES:
         raise ValueError("manifest paths or aggregate size invalid")
-    if "Cargo.toml" not in paths or "Cargo.lock" not in paths:
+    required = {"Cargo.toml", "Cargo.lock"} if cargo_root == "." else {
+        f"{cargo_root}/Cargo.toml", f"{cargo_root}/Cargo.lock"
+    }
+    if not required.issubset(paths):
         raise ValueError("manifest lacks Cargo root files")
     if sha256(canonical_json(manifest)) != envelope["manifest_sha256"]:
         raise ValueError("manifest digest mismatch")
@@ -462,6 +547,8 @@ def verify_and_extract(envelope: object, destination: Path) -> dict:
         "archive_sha256": envelope["archive_sha256"],
         "files": len(manifest),
         "bytes": sum(entry["bytes"] for entry in manifest),
+        "cargo_root": envelope["provenance"].get("cargo_root", "."),
+        "vendor_root": envelope["provenance"].get("vendor_root"),
     }
 
 

@@ -91,7 +91,7 @@ class VendorAdmissionTests(unittest.TestCase):
                 self.assertIsNotNone(member)
                 self.assertEqual(member.read(), original)
 
-    def test_application_path_collision_is_refused(self):
+    def test_legacy_vendor_snapshot_path_collision_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             app, source = _app_with_vendor(Path(tmp))
             relative = "left-pad-1.0.0/src/lib.rs"

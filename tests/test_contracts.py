@@ -148,6 +148,51 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 config.load_config(path)
 
+    def test_source_sibling_config_is_exactly_pinned_and_path_bounded(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = {
+                "receipt_dir": str(root / "receipts"),
+                "real_cargo": str(root / "cargo"),
+                "nodes": {
+                    architecture: {
+                        "node": f"{architecture}-host", "host": "example.invalid", "port": 22,
+                        "user": "builder", "identity_file": str(root / "key"),
+                        "known_hosts_file": str(root / "known_hosts"),
+                        "toolchain": f"pinned-{architecture}", "expected_worker_sha256": "a" * 64,
+                    }
+                    for architecture in ("x86_64", "aarch64")
+                },
+                "source_siblings": [{
+                    "name": "Libraries", "path": "../Libraries",
+                    "origin": "https://example.invalid/RecursiveIntell/Libraries.git",
+                    "commit": "b" * 40, "include": ["crate"], "tree_sha256": "c" * 64,
+                }],
+                "vendor_source": {
+                    "name": "cargo-vendor", "path": "../cargo-vendor",
+                    "origin": "https://example.invalid/RecursiveIntell/cargo-vendor.git",
+                    "commit": "d" * 40, "include": ["crate"], "tree_sha256": "e" * 64,
+                },
+            }
+            path = root / "config.json"
+            path.write_text(json.dumps(payload))
+            loaded = config.load_config(path)
+            self.assertEqual(loaded.source_siblings[0].name, "Libraries")
+            self.assertEqual(loaded.vendor_source.name, "cargo-vendor")
+            payload["unexpected"] = True
+            path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "optional source declarations"):
+                config.load_config(path)
+            del payload["unexpected"]
+            payload["vendor_source"]["path"] = "../../outside"
+            path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "vendor path must be exactly"):
+                config.load_config(path)
+            payload["source_siblings"][0]["path"] = "../../outside"
+            path.write_text(json.dumps(payload))
+            with self.assertRaisesRegex(ValueError, "sibling path must be exactly"):
+                config.load_config(path)
+
 
 class RoutingTests(unittest.TestCase):
     def test_tauri_commands_are_explicitly_local_only(self):
@@ -335,7 +380,7 @@ class RoutingTests(unittest.TestCase):
             with (
                 mock.patch("cpu_router.cargo_wrapper.load_config", return_value=settings),
                 mock.patch("cpu_router.cargo_wrapper.local_node", return_value="client"),
-                mock.patch("cpu_router.cargo_wrapper.git_snapshot", return_value=source),
+                mock.patch("cpu_router.cargo_wrapper._build_remote_snapshot", return_value=source),
                 mock.patch("cpu_router.cargo_wrapper.dispatch", return_value=(receipt, response, root / "receipt.json")),
                 mock.patch("cpu_router.cargo_wrapper.subprocess.run", return_value=git_root),
                 mock.patch("cpu_router.cargo_wrapper.sys.argv", ["cpu-cargo", "check"]),
