@@ -1,6 +1,8 @@
 {
   "receipt_dir": "~/.local/state/cpu-router/client-receipts",
   "real_cargo": "~/.cargo/bin/cargo",
+  "source_siblings": [],
+  "vendor_source": null,
   "nodes": {
     "x86_64": {
       "node": "X86_BUILD_HOSTNAME",

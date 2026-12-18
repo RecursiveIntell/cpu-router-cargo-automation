@@ -5,18 +5,28 @@ from __future__ import annotations
 import base64
 import gzip
 import hashlib
+import json
 import os
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import NoReturn
 
 from .client import dispatch, local_node
-from .config import Config, load_config
+from .config import Config, SourceTree, load_config
 from .protocol import ELF_MACHINES
-from .snapshot import git_snapshot, validate_cargo_request
+from .snapshot import (
+    build_snapshot_with_siblings,
+    excluded_path,
+    git_snapshot,
+    read_regular_file_no_follow,
+    sibling_tree_digest,
+    validate_cargo_request,
+    validate_relative_path,
+)
 
 TARGET_ARCHITECTURES = {
     "x86_64-unknown-linux-gnu": "x86_64",
@@ -126,6 +136,111 @@ def promote_artifact(
     return output
 
 
+def _path_values(value):
+    """Yield every TOML value named `path`, including target/workspace dependency tables."""
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key == "path" and isinstance(item, str):
+                yield item
+            else:
+                yield from _path_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _path_values(item)
+
+
+def _external_cargo_paths(root: Path, base_snapshot) -> set[Path]:
+    external: set[Path] = set()
+    for entry in base_snapshot.manifest:
+        relative = entry["path"]
+        if PurePosixPath(relative).name != "Cargo.toml":
+            continue
+        data, _ = read_regular_file_no_follow(root, validate_relative_path(relative))
+        try:
+            manifest = tomllib.loads(data.decode("utf-8"))
+        except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+            raise ValueError(f"Cargo manifest is not valid TOML: {relative}") from exc
+        manifest_dir = root / PurePosixPath(relative).parent
+        for path_value in _path_values(manifest):
+            path = PurePosixPath(path_value)
+            if path.is_absolute() or any(part == ".." for part in path.parts):
+                candidate = (manifest_dir / Path(path_value)).resolve(strict=False)
+                if not candidate.is_relative_to(root):
+                    external.add(candidate)
+    return external
+
+
+def _resolve_source_tree(app_root: Path, tree: SourceTree) -> dict:
+    source_root = (app_root / tree.path).resolve(strict=True)
+    git_root = Path(subprocess.check_output(
+        ["git", "-C", str(source_root), "rev-parse", "--show-toplevel"], text=True
+    ).strip()).resolve(strict=True)
+    if git_root != source_root:
+        raise ValueError(f"source tree {tree.name} is not a Git root")
+    head = subprocess.check_output(
+        ["git", "-C", str(source_root), "rev-parse", "HEAD"], text=True
+    ).strip()
+    if head != tree.commit:
+        raise ValueError(f"source tree {tree.name} commit does not match its pin")
+    origin = subprocess.check_output(
+        ["git", "-C", str(source_root), "remote", "get-url", "origin"], text=True
+    ).strip()
+    if origin != tree.origin:
+        raise ValueError(f"source tree {tree.name} origin does not match its pin")
+    status = subprocess.check_output([
+        "git", "-C", str(source_root), "status", "--porcelain=v1", "--untracked-files=all"
+    ])
+    if status:
+        raise ValueError(f"source tree {tree.name} is dirty")
+    tracked = subprocess.check_output(["git", "-C", str(source_root), "ls-files", "-z"])
+    candidates = [item for item in tracked.decode().split("\0") if item]
+    files = sorted({
+        item for item in candidates
+        if any(item == prefix or item.startswith(prefix + "/") for prefix in tree.include)
+        and not excluded_path(item)
+    })
+    missing = [prefix for prefix in tree.include if not any(
+        item == prefix or item.startswith(prefix + "/") for item in files
+    )]
+    if missing:
+        raise ValueError(f"source tree {tree.name} include prefixes are absent: {missing}")
+    if not files:
+        raise ValueError(f"source tree {tree.name} admits no files")
+    digest = sibling_tree_digest(source_root, files)
+    if digest != tree.tree_sha256:
+        raise ValueError(f"source tree {tree.name} tree digest does not match its pin")
+    return {"root": str(source_root), "files": files, "tree_sha256": tree.tree_sha256}
+
+
+def _build_remote_snapshot(root: Path, config: Config):
+    base = git_snapshot(root)
+    external = _external_cargo_paths(root, base)
+    siblings = {
+        tree.name: _resolve_source_tree(root, tree) for tree in config.source_siblings
+    }
+    vendor = (
+        None
+        if config.vendor_source is None
+        else _resolve_source_tree(root, config.vendor_source)
+    )
+    if external and not siblings:
+        raise ValueError("external Cargo path dependencies require pinned source_siblings config")
+    for target in external:
+        covered = False
+        for tree in config.source_siblings:
+            source_root = (root / tree.path).resolve(strict=True)
+            if target.is_relative_to(source_root):
+                relative = target.relative_to(source_root).as_posix()
+                if any(relative == prefix or relative.startswith(prefix + "/") for prefix in tree.include):
+                    covered = True
+                    break
+        if not covered:
+            raise ValueError(f"external Cargo path dependency is not covered by a pinned source: {target}")
+    if siblings or vendor is not None:
+        return build_snapshot_with_siblings(root, siblings, vendor=vendor)
+    return base
+
+
 def main() -> int:
     config = load_config()
     arguments = sys.argv[1:]
@@ -160,7 +275,7 @@ def main() -> int:
         return 1
     root = Path(root_result.stdout.strip()).resolve(strict=True)
     try:
-        snapshot = git_snapshot(root)
+        snapshot = _build_remote_snapshot(root, config)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         print(f"[cpu-router] source admission failed: {exc}", file=sys.stderr)
         return 1
@@ -213,16 +328,20 @@ def main() -> int:
             end="" if result["stderr_tail"].endswith("\n") else "\n",
             file=sys.stderr,
         )
-    if action == "build":
-        output = promote_artifact(root, result.get("artifact"), architecture, target)
-        print(f"[cpu-router] verified artifact: {output}", file=sys.stderr)
-    after = git_snapshot(root)
+    try:
+        after = _build_remote_snapshot(root, config)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"[cpu-router] source re-binding failed: {exc}", file=sys.stderr)
+        return 1
     if (
         after.manifest_sha256 != snapshot.manifest_sha256
         or after.archive_sha256 != snapshot.archive_sha256
     ):
         print("[cpu-router] admitted source changed during remote job", file=sys.stderr)
         return 1
+    if action == "build":
+        output = promote_artifact(root, result.get("artifact"), architecture, target)
+        print(f"[cpu-router] verified artifact: {output}", file=sys.stderr)
     print(f"[cpu-router] verified receipt: {path}", file=sys.stderr)
     return 0
 

@@ -88,7 +88,7 @@ cp config.example.json ~/.config/cpu-router/config.json
 chmod 600 ~/.config/cpu-router/config.json
 ```
 
-`config.json` must name both architecture owners, pinned toolchains, dedicated task-key path, dedicated known-hosts file, and the expected digest of the installed worker source on that owner. The digest covers `worker.py`, `protocol.py`, `snapshot.py`, and `__init__.py`. Obtain it without printing source:
+`config.json` must name both architecture owners, pinned toolchains, dedicated task-key path, dedicated known-hosts file, and the expected SHA-256 of the worker execution closure (`worker.py`, `protocol.py`, `snapshot.py`, and `__init__.py`) on each owner. This detects drift in those four package files, not whole-package integrity or installed dependencies. Obtain the value without printing source:
 
 ```bash
 cpu-router-worker-sha256
@@ -180,6 +180,29 @@ Force a local execution:
 ```bash
 CPU_ROUTER_LOCAL=1 cargo check
 ```
+
+## Pinned external Cargo sources
+
+Remote jobs snapshot the current Git worktree. If a tracked `Cargo.toml` points to a sibling outside it, `cpu-cargo` refuses the job unless `config.json` declares the exact source. The declaration is client-local; the snapshot carries selected source bytes in its bounded archive, plus the file manifest, digests, and bounded source-layout/provenance metadata.
+
+Each `source_siblings` entry has these required fields:
+
+```json
+{
+  "name": "Libraries",
+  "path": "../Libraries",
+  "origin": "https://github.com/OWNER/Libraries.git",
+  "commit": "<full 40-character Git SHA>",
+  "include": ["crate-a", "crate-b"],
+  "tree_sha256": "<64-character SHA-256>"
+}
+```
+
+Each declaration requires exactly `name`, `path`, `origin`, `commit`, `include`, and `tree_sha256`. `path` must be `../<name>`; the resolved tree must be a clean direct neighboring Git checkout whose origin string and full lowercase 40-character commit match. `include` is a non-empty list of normalized relative tracked-file or directory prefixes. Matching tracked files are selected, except excluded control/derived paths. `tree_sha256` is SHA-256 over the canonical JSON encoding of sorted `{path, sha256}` rows for those selected files. Every external Cargo path target must lie beneath a configured sibling's included prefix. The snapshot places the app and sibling beneath a common `_workspace/` parent and records the Cargo root, preserving manifest-relative paths such as `../Libraries/crate-a`. Missing or unpinned external paths fail closed before dispatch.
+
+`vendor_source` is either `null` or one separately pinned direct-sibling Git tree with the same required fields. Include the vendored crate directories and `.cargo-checksum.json` files needed by the lockfile; Cargo checks required source files during the offline job. The worker creates a private per-job Cargo source-replacement config pointing at the verified extracted vendor tree; repository `.cargo` configuration is excluded from every snapshot, so it is never extracted for the job. This replacement covers crates.io only. Git or alternate-registry dependencies are not admitted through this field and fail under the worker's offline Cargo policy unless separately supported by a later protocol change.
+
+The source roots are checked again after the remote job, and a changed source tree rejects the result. The snapshot allows at most 5,000 files, 2 MiB per file, 32 MiB aggregate source, and 8 MiB compressed archive. These checks detect mismatches at admission and re-binding; they do not make concurrent local edits impossible.
 
 ## Snapshot contract
 

@@ -24,7 +24,7 @@ from .protocol import (
     canonical_architecture,
     sha256,
 )
-from .snapshot import validate_cargo_request, validate_envelope, verify_and_extract
+from .snapshot import validate_cargo_request, validate_envelope, validate_relative_path, verify_and_extract
 
 MAX_INPUT = 12_000_000
 MAX_BUILD_ARTIFACT = 67_108_864
@@ -118,6 +118,25 @@ def validate_job(
     return value, command
 
 
+def configure_vendor_source(cargo_home: Path, source_root: Path, vendor_root: str) -> Path:
+    """Install a worker-owned crates.io replacement pointing only into verified source."""
+    relative = validate_relative_path(vendor_root)
+    source = source_root.resolve(strict=True)
+    vendor_path = source.joinpath(*relative.parts).resolve(strict=True)
+    vendor_path.relative_to(source)
+    if not vendor_path.is_dir():
+        raise ValueError("declared vendor root is not a directory")
+    config = cargo_home / "config.toml"
+    with config.open("x", encoding="utf-8") as handle:
+        handle.write(
+            '[source.crates-io]\nreplace-with = "cpu-router-vendor"\n'
+            '[source.cpu-router-vendor]\ndirectory = '
+            + json.dumps(str(vendor_path))
+            + "\n"
+        )
+    return vendor_path
+
+
 def cargo_job(value: object, requested_architecture: str) -> dict:
     node, architecture, toolchain = configured_runtime()
     actual = canonical_architecture(platform.machine())
@@ -135,6 +154,11 @@ def cargo_job(value: object, requested_architecture: str) -> dict:
         source_root = job_root / "source"
         snapshot_result = verify_and_extract(admitted["snapshot"], source_root)
         env = cargo_environment(job_root, toolchain_root, architecture)
+        vendor_root_value = snapshot_result["vendor_root"]
+        if vendor_root_value is not None:
+            configure_vendor_source(Path(env["CARGO_HOME"]), source_root, vendor_root_value)
+        cargo_root_value = snapshot_result["cargo_root"]
+        cargo_root = source_root if cargo_root_value == "." else source_root / cargo_root_value
         metadata = subprocess.run(
             [
                 str(cargo),
@@ -145,7 +169,7 @@ def cargo_job(value: object, requested_architecture: str) -> dict:
                 "--offline",
                 "--no-deps",
             ],
-            cwd=source_root,
+            cwd=cargo_root,
             env=env,
             capture_output=True,
             text=True,
@@ -156,7 +180,7 @@ def cargo_job(value: object, requested_architecture: str) -> dict:
             raise TaskFailed("cargo metadata failed: " + metadata.stderr[-8192:])
         proc = subprocess.run(
             [str(cargo), *command],
-            cwd=source_root,
+            cwd=cargo_root,
             env=env,
             capture_output=True,
             text=True,
